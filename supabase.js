@@ -12,12 +12,17 @@ async function sbCurrentUser() {
 
 /* ---------- حضور و غیاب ---------- */
 async function sbLoadAttendance() {
+  const u = await sbCurrentUser();
+  if (!u) throw new Error('کاربر وارد سیستم نشده است.');
+
   const res = await sb
     .from('attendance')
     .select('id, started_at, ended_at')
+    .eq('user_id', u.id)
     .order('started_at', { ascending: true });
-  if (res.error || !res.data) return [];
-  return res.data.map(function (r) {
+
+  if (res.error) throw res.error;
+  return (res.data || []).map(function (r) {
     return {
       id: r.id,
       in: r.started_at,
@@ -26,20 +31,86 @@ async function sbLoadAttendance() {
   });
 }
 
+/*
+ * حضور و غیاب را به‌صورت تفاضلی ذخیره می‌کنیم:
+ * - رکوردهای جدید درج می‌شوند.
+ * - رکوردهای قبلی به‌روزرسانی می‌شوند.
+ * - رکوردهای حذف‌شده فقط پس از موفقیت ذخیره‌سازی حذف می‌شوند.
+ * این روش از پاک‌کردن همه اطلاعات قبل از INSERT جلوگیری می‌کند.
+ */
 async function sbSaveAttendance(list) {
   const u = await sbCurrentUser();
-  if (!u) return;
-  await sb.from('attendance').delete().eq('user_id', u.id);
-  if (list && list.length > 0) {
-    const rows = list.map(function (s) {
-      return {
-        user_id: u.id,
-        started_at: s.in,
-        ended_at: s.out || null
-      };
-    });
-    await sb.from('attendance').insert(rows);
+  if (!u) throw new Error('کاربر وارد سیستم نشده است.');
+
+  const existingRes = await sb
+    .from('attendance')
+    .select('id, started_at, ended_at')
+    .eq('user_id', u.id);
+
+  if (existingRes.error) throw existingRes.error;
+
+  const existingRows = existingRes.data || [];
+  const existingIds = new Set(existingRows.map(function (r) {
+    return String(r.id);
+  }));
+  const keptIds = new Set();
+
+  for (const s of (list || [])) {
+    const row = {
+      user_id: u.id,
+      started_at: s.in,
+      ended_at: s.out || null
+    };
+
+    // شناسه‌های local-* هنوز در دیتابیس وجود ندارند.
+    if (s.id != null && !String(s.id).startsWith('local-') && existingIds.has(String(s.id))) {
+      const updateRes = await sb
+        .from('attendance')
+        .update({ started_at: row.started_at, ended_at: row.ended_at })
+        .eq('id', s.id)
+        .eq('user_id', u.id);
+
+      if (updateRes.error) throw updateRes.error;
+      keptIds.add(String(s.id));
+    } else {
+      // اگر درخواست قبلی درج شده ولی هنوز شناسه‌اش در مرورگر به‌روزرسانی نشده،
+      // همان رکورد را پیدا می‌کنیم تا با ذخیره سریع/پشت‌سرهم، تکراری ساخته نشود.
+      const matched = existingRows.find(function (r) {
+        return r.started_at === row.started_at && (r.ended_at || null) === row.ended_at;
+      });
+
+      if (matched) {
+        keptIds.add(String(matched.id));
+      } else {
+        const insertRes = await sb
+          .from('attendance')
+          .insert(row)
+          .select('id')
+          .single();
+
+        if (insertRes.error) throw insertRes.error;
+        if (insertRes.data && insertRes.data.id != null) {
+          keptIds.add(String(insertRes.data.id));
+        }
+      }
+    }
   }
+
+  const removedIds = Array.from(existingIds).filter(function (id) {
+    return !keptIds.has(id);
+  });
+
+  if (removedIds.length) {
+    const deleteRes = await sb
+      .from('attendance')
+      .delete()
+      .eq('user_id', u.id)
+      .in('id', removedIds);
+
+    if (deleteRes.error) throw deleteRes.error;
+  }
+
+  return await sbLoadAttendance();
 }
 
 /* ---------- مرخصی ---------- */
