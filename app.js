@@ -1267,10 +1267,30 @@ async function handleClearAll() {
 }
 
 function getAttendance() { return load(KEY_ATTEND) || []; }
+
+// ذخیره‌های متوالی را صف‌بندی می‌کنیم تا پاسخ درخواست قبلی، تغییر جدیدتر را بازنویسی نکند.
+let attendanceSaveQueue = Promise.resolve();
 function saveAttendance(list) {
   save(KEY_ATTEND, list);
   if (typeof sbSaveAttendance === 'function') {
-    sbSaveAttendance(list).catch(function () {});
+    const snapshot = JSON.parse(JSON.stringify(list || []));
+    attendanceSaveQueue = attendanceSaveQueue
+      .then(async function () {
+        const savedRows = await sbSaveAttendance(snapshot);
+        // شناسه‌های واقعی Supabase را نگه می‌داریم تا ذخیره بعدی رکورد تکراری نسازد.
+        const current = getAttendance();
+        const sameSnapshot = JSON.stringify(current) === JSON.stringify(snapshot);
+        if (sameSnapshot && Array.isArray(savedRows)) {
+          save(KEY_ATTEND, savedRows);
+          renderAttendance();
+          renderReports();
+          updateToday();
+        }
+      })
+      .catch(function (err) {
+        console.error('خطا در ذخیره حضور و غیاب در Supabase:', err);
+        alert('ذخیره حضور و غیاب در سرور انجام نشد. اطلاعات فعلاً در همین مرورگر باقی مانده است.\n\n' + (err && err.message ? err.message : String(err)));
+      });
   }
 }
 
