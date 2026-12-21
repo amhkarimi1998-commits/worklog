@@ -6,23 +6,47 @@ const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 /* ---------- کاربر جاری ---------- */
 async function sbCurrentUser() {
   const res = await sb.auth.getUser();
-  if (res.error) return null;
+  if (res.error) throw res.error;
   return res.data ? res.data.user : null;
+}
+
+/*
+ * دریافت تمام ردیف‌های یک جدول از Supabase.
+ * Supabase به‌صورت پیش‌فرض تعداد ردیف‌های هر پاسخ را محدود می‌کند؛
+ * بنابراین باید با range صفحه‌بندی کنیم تا سوابق قدیمی/جدید جا نمانند.
+ */
+async function sbGetAllAttendanceRows(userId) {
+  const allRows = [];
+  const pageSize = 1000;
+
+  for (let from = 0; ; from += pageSize) {
+    const to = from + pageSize - 1;
+    const res = await sb
+      .from('attendance')
+      .select('id, user_id, started_at, ended_at')
+      .eq('user_id', userId)
+      .order('started_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, to);
+
+    if (res.error) throw res.error;
+
+    const rows = res.data || [];
+    allRows.push(...rows);
+
+    if (rows.length < pageSize) break;
+  }
+
+  return allRows;
 }
 
 /* ---------- حضور و غیاب ---------- */
 async function sbLoadAttendance() {
   const u = await sbCurrentUser();
-  if (!u) throw new Error('کاربر وارد سیستم نشده است.');
+  if (!u) throw new Error('کاربر وارد سیستم نشده است. لطفاً دوباره وارد شوید.');
 
-  const res = await sb
-    .from('attendance')
-    .select('id, started_at, ended_at')
-    .eq('user_id', u.id)
-    .order('started_at', { ascending: true });
-
-  if (res.error) throw res.error;
-  return (res.data || []).map(function (r) {
+  const rows = await sbGetAllAttendanceRows(u.id);
+  return rows.map(function (r) {
     return {
       id: r.id,
       in: r.started_at,
@@ -32,81 +56,102 @@ async function sbLoadAttendance() {
 }
 
 /*
- * حضور و غیاب را به‌صورت تفاضلی ذخیره می‌کنیم:
+ * ذخیره تفاضلی حضور و غیاب:
  * - رکوردهای جدید درج می‌شوند.
- * - رکوردهای قبلی به‌روزرسانی می‌شوند.
- * - رکوردهای حذف‌شده فقط پس از موفقیت ذخیره‌سازی حذف می‌شوند.
- * این روش از پاک‌کردن همه اطلاعات قبل از INSERT جلوگیری می‌کند.
+ * - رکوردهای موجود به‌روزرسانی می‌شوند.
+ * - رکوردهایی که از فهرست برنامه حذف شده‌اند، در پایان حذف می‌شوند.
+ * نکته مهم: فهرست سوابق موجود ابتدا به‌صورت صفحه‌بندی‌شده و کامل خوانده می‌شود؛
+ * در نتیجه رکوردهای خارج از ۱۰۰۰ ردیف اول اشتباهاً رکورد جدید تلقی یا حذف نمی‌شوند.
  */
 async function sbSaveAttendance(list) {
   const u = await sbCurrentUser();
-  if (!u) throw new Error('کاربر وارد سیستم نشده است.');
+  if (!u) throw new Error('کاربر وارد سیستم نشده است. لطفاً دوباره وارد شوید.');
 
-  const existingRes = await sb
-    .from('attendance')
-    .select('id, started_at, ended_at')
-    .eq('user_id', u.id);
-
-  if (existingRes.error) throw existingRes.error;
-
-  const existingRows = existingRes.data || [];
+  const safeList = Array.isArray(list) ? list : [];
+  const existingRows = await sbGetAllAttendanceRows(u.id);
   const existingIds = new Set(existingRows.map(function (r) {
     return String(r.id);
   }));
   const keptIds = new Set();
 
-  for (const s of (list || [])) {
+  for (const s of safeList) {
+    if (!s || !s.in) continue;
+
     const row = {
       user_id: u.id,
       started_at: s.in,
       ended_at: s.out || null
     };
 
-    // شناسه‌های local-* هنوز در دیتابیس وجود ندارند.
-    if (s.id != null && !String(s.id).startsWith('local-') && existingIds.has(String(s.id))) {
+    const suppliedId = s.id == null ? '' : String(s.id);
+    const hasDatabaseId = suppliedId && !suppliedId.startsWith('local-') && existingIds.has(suppliedId);
+
+    if (hasDatabaseId) {
       const updateRes = await sb
         .from('attendance')
-        .update({ started_at: row.started_at, ended_at: row.ended_at })
-        .eq('id', s.id)
-        .eq('user_id', u.id);
+        .update({
+          started_at: row.started_at,
+          ended_at: row.ended_at
+        })
+        .eq('id', suppliedId)
+        .eq('user_id', u.id)
+        .select('id')
+        .maybeSingle();
 
       if (updateRes.error) throw updateRes.error;
-      keptIds.add(String(s.id));
-    } else {
-      // اگر درخواست قبلی درج شده ولی هنوز شناسه‌اش در مرورگر به‌روزرسانی نشده،
-      // همان رکورد را پیدا می‌کنیم تا با ذخیره سریع/پشت‌سرهم، تکراری ساخته نشود.
-      const matched = existingRows.find(function (r) {
-        return r.started_at === row.started_at && (r.ended_at || null) === row.ended_at;
-      });
-
-      if (matched) {
-        keptIds.add(String(matched.id));
+      if (updateRes.data && updateRes.data.id != null) {
+        keptIds.add(String(updateRes.data.id));
       } else {
+        // اگر شناسه در فاصله خواندن و ویرایش حذف شده باشد، آن را درج می‌کنیم.
         const insertRes = await sb
           .from('attendance')
           .insert(row)
           .select('id')
           .single();
-
         if (insertRes.error) throw insertRes.error;
-        if (insertRes.data && insertRes.data.id != null) {
-          keptIds.add(String(insertRes.data.id));
-        }
+        keptIds.add(String(insertRes.data.id));
+      }
+      continue;
+    }
+
+    // رکورد محلی را با یک ردیف موجود و هنوز استفاده‌نشده تطبیق بده.
+    // این کار مانع درج تکراری می‌شود و ردیف‌های تکراری واقعی را هم بی‌دلیل
+    // به یک ردیف واحد تبدیل نمی‌کند.
+    const matched = existingRows.find(function (r) {
+      return !keptIds.has(String(r.id)) &&
+        r.started_at === row.started_at &&
+        (r.ended_at || null) === row.ended_at;
+    });
+
+    if (matched) {
+      keptIds.add(String(matched.id));
+    } else {
+      const insertRes = await sb
+        .from('attendance')
+        .insert(row)
+        .select('id')
+        .single();
+      if (insertRes.error) throw insertRes.error;
+      if (insertRes.data && insertRes.data.id != null) {
+        keptIds.add(String(insertRes.data.id));
       }
     }
   }
 
+  // حذف فقط پس از موفقیت همه INSERT/UPDATEها انجام می‌شود.
   const removedIds = Array.from(existingIds).filter(function (id) {
     return !keptIds.has(id);
   });
 
-  if (removedIds.length) {
+  // از ارسال فهرست بسیار بزرگ به یک درخواست IN جلوگیری می‌کنیم.
+  const deleteBatchSize = 500;
+  for (let i = 0; i < removedIds.length; i += deleteBatchSize) {
+    const batch = removedIds.slice(i, i + deleteBatchSize);
     const deleteRes = await sb
       .from('attendance')
       .delete()
       .eq('user_id', u.id)
-      .in('id', removedIds);
-
+      .in('id', batch);
     if (deleteRes.error) throw deleteRes.error;
   }
 
@@ -119,8 +164,8 @@ async function sbLoadLeaves() {
     .from('leaves')
     .select('*')
     .order('created_at', { ascending: true });
-  if (res.error || !res.data) return [];
-  return res.data.map(function (r) {
+  if (res.error) throw res.error;
+  return (res.data || []).map(function (r) {
     if (r.kind === 'daily') {
       return {
         id: r.id,
@@ -146,8 +191,11 @@ async function sbLoadLeaves() {
 
 async function sbSaveLeaves(list) {
   const u = await sbCurrentUser();
-  if (!u) return;
-  await sb.from('leaves').delete().eq('user_id', u.id);
+  if (!u) throw new Error('کاربر وارد سیستم نشده است. لطفاً دوباره وارد شوید.');
+
+  const deleteRes = await sb.from('leaves').delete().eq('user_id', u.id);
+  if (deleteRes.error) throw deleteRes.error;
+
   if (list && list.length > 0) {
     const rows = list.map(function (rec) {
       if (rec.type === 'daily') {
@@ -171,7 +219,8 @@ async function sbSaveLeaves(list) {
         note: rec.note || ''
       };
     });
-    await sb.from('leaves').insert(rows);
+    const insertRes = await sb.from('leaves').insert(rows);
+    if (insertRes.error) throw insertRes.error;
   }
 }
 
@@ -181,8 +230,8 @@ async function sbLoadHolidays() {
     .from('holidays')
     .select('id, holiday_date, title')
     .order('holiday_date', { ascending: true });
-  if (res.error || !res.data) return [];
-  return res.data.map(function (r) {
+  if (res.error) throw res.error;
+  return (res.data || []).map(function (r) {
     return {
       id: r.id,
       date: r.holiday_date,
@@ -193,8 +242,11 @@ async function sbLoadHolidays() {
 
 async function sbSaveHolidays(list) {
   const u = await sbCurrentUser();
-  if (!u) return;
-  await sb.from('holidays').delete().eq('user_id', u.id);
+  if (!u) throw new Error('کاربر وارد سیستم نشده است. لطفاً دوباره وارد شوید.');
+
+  const deleteRes = await sb.from('holidays').delete().eq('user_id', u.id);
+  if (deleteRes.error) throw deleteRes.error;
+
   if (list && list.length > 0) {
     const rows = list.map(function (h) {
       return {
@@ -203,14 +255,16 @@ async function sbSaveHolidays(list) {
         title: h.title || ''
       };
     });
-    await sb.from('holidays').insert(rows);
+    const insertRes = await sb.from('holidays').insert(rows);
+    if (insertRes.error) throw insertRes.error;
   }
 }
 
-/* ---------- همگام‌سازی: اول از سرور بخوان، اگر خالی بود و کلاینت داده دارد، یک بار آپلود کن ---------- */
+/* ---------- همگام‌سازی ---------- */
 async function sbSyncAll() {
   const localAtt = JSON.parse(localStorage.getItem('worklog:attendance') || '[]');
   const remoteAtt = await sbLoadAttendance();
+
   if (remoteAtt.length === 0 && localAtt.length > 0) {
     await sbSaveAttendance(localAtt);
     const fresh = await sbLoadAttendance();
